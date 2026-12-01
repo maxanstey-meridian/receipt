@@ -1,5 +1,6 @@
 using CasesApi;
 using Microsoft.EntityFrameworkCore;
+using Receipt;
 using Receipt.AspNetCore;
 using Receipt.EntityFrameworkCore;
 
@@ -54,14 +55,39 @@ app.MapPost(
             return TypedResults.Created($"/cases/{entity.Id}", dto);
         }
     )
-    .WithReceipt<CreateCaseRequest>(x =>
-        x.Operation("CreateCase")
-            .KeyFromHeader("Idempotency-Key")
-            .ScopedBy(ctx => "")
-            .Fingerprint(req => new { req.Title, req.Description })
-            .ReplayCreatedResource<Case>()
-            .UseSameTransactionAs<CasesDbContext>()
-            .ExpiresAfter(TimeSpan.FromHours(24))
-    );
+    .WithReceipt<CreateCaseRequest>(x => ConfigureReceipt(x, "CreateCase"));
+
+app.MapPost(
+        "/cases-save",
+        async Task<IResult> (CreateCaseRequest request, CasesDbContext db) =>
+        {
+            var entity = new Case
+            {
+                Id = Guid.NewGuid(),
+                Title = request.Title,
+                Description = request.Description,
+                CreatedAt = DateTimeOffset.UtcNow,
+            };
+
+            db.Cases.Add(entity);
+            await db.SaveChangesAsync();
+
+            var dto = new CaseDto(entity.Id, entity.Title, entity.Description, entity.CreatedAt);
+            return TypedResults.Created($"/cases-save/{entity.Id}", dto);
+        }
+    )
+    .WithReceipt<CreateCaseRequest>(x => ConfigureReceipt(x, "CreateCaseSave"));
 
 app.Run();
+
+static void ConfigureReceipt(ReceiptOptionsBuilder<CreateCaseRequest> options, string operation)
+{
+    options
+        .Operation(operation)
+        .KeyFromHeader("Idempotency-Key")
+        .ScopedBy(ctx => "")
+        .Fingerprint(req => new { req.Title, req.Description })
+        .ReplayCreatedResource<Case>()
+        .UseSameTransactionAs<CasesDbContext>()
+        .ExpiresAfter(TimeSpan.FromHours(24));
+}

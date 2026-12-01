@@ -40,52 +40,132 @@ public sealed class ReceiptEndpointFilter<TRequest>
 
         var dbContext = ResolveDbContext(services);
         object? handlerResult = null;
+        EntityEntry? createdEntry = null;
+        var createdResourceType = _options.CreatedResourceType;
 
-        var runner = services.GetRequiredService<ReceiptRunner>();
-        var outcome = await runner.ExecuteAsync(
-            _options.OperationName!,
-            key,
-            scope,
-            fingerprint,
-            _options.ExpiresAfter!.Value,
-            async () =>
-            {
-                handlerResult = await next(context);
-
-                var statusCode = (handlerResult as IStatusCodeHttpResult)?.StatusCode ?? 200;
-                if (statusCode >= 400)
-                {
-                    return new HandlerExecution(null, null);
-                }
-
-                CapturedResource? resource = null;
-                if (_options.CreatedResourceType is not null)
-                {
-                    var entry = SnapshotCreatedEntry(dbContext, _options.CreatedResourceType);
-                    await dbContext.SaveChangesAsync(httpContext.RequestAborted);
-                    resource = ExtractPrimaryKey(entry);
-                }
-
-                var payload = ReceiptResponseCapture.SerializeOutcome(handlerResult);
-                return new HandlerExecution(new CommandOutcome(payload), resource);
-            },
-            httpContext.RequestAborted
-        );
-
-        return outcome.Status switch
+        void CaptureCreatedEntry(object? sender, SavingChangesEventArgs args)
         {
-            ReceiptOutcomeStatus.Executed => handlerResult,
-            ReceiptOutcomeStatus.HandlerError => handlerResult,
-            ReceiptOutcomeStatus.Replayed => ReceiptResponseCapture.BuildReplayResult(
-                outcome.Outcome!,
-                httpContext
-            ),
-            ReceiptOutcomeStatus.FingerprintMismatch => ReceiptProblemDetails.FingerprintMismatch(),
-            ReceiptOutcomeStatus.InProgress => ReceiptProblemDetails.OperationInProgress(),
-            _ => throw new InvalidOperationException(
-                $"Unexpected receipt outcome status: {outcome.Status}"
-            ),
-        };
+            if (createdResourceType is null)
+            {
+                return;
+            }
+
+            var added = dbContext
+                .ChangeTracker.Entries()
+                .Where(e =>
+                    e.Entity.GetType() == createdResourceType && e.State == EntityState.Added
+                )
+                .ToList();
+
+            if (added.Count > 1)
+            {
+                throw new InvalidOperationException(
+                    $"Declared ReplayCreatedResource<{createdResourceType.Name}> but multiple {createdResourceType.Name} entities were added."
+                );
+            }
+
+            if (added.Count == 0)
+            {
+                return;
+            }
+
+            if (createdEntry is not null && !ReferenceEquals(createdEntry.Entity, added[0].Entity))
+            {
+                throw new InvalidOperationException(
+                    $"Declared ReplayCreatedResource<{createdResourceType.Name}> but multiple {createdResourceType.Name} entities were added."
+                );
+            }
+
+            createdEntry = added[0];
+        }
+
+        if (createdResourceType is not null)
+        {
+            dbContext.SavingChanges += CaptureCreatedEntry;
+        }
+
+        try
+        {
+            var runner = services.GetRequiredService<ReceiptRunner>();
+            var outcome = await runner.ExecuteAsync(
+                _options.OperationName!,
+                key,
+                scope,
+                fingerprint,
+                _options.ExpiresAfter!.Value,
+                async () =>
+                {
+                    handlerResult = await next(context);
+
+                    var statusCode = (handlerResult as IStatusCodeHttpResult)?.StatusCode ?? 200;
+                    if (statusCode >= 400)
+                    {
+                        return new HandlerExecution(null, null);
+                    }
+
+                    if (createdResourceType is not null && createdEntry is not null)
+                    {
+                        var multiple = dbContext
+                            .ChangeTracker.Entries()
+                            .Any(e =>
+                                e.Entity.GetType() == createdResourceType
+                                && e.State == EntityState.Added
+                            );
+                        if (multiple)
+                        {
+                            throw new InvalidOperationException(
+                                $"Declared ReplayCreatedResource<{createdResourceType.Name}> but multiple {createdResourceType.Name} entities were added."
+                            );
+                        }
+                    }
+
+                    CapturedResource? resource = null;
+                    if (createdResourceType is not null)
+                    {
+                        if (createdEntry is null)
+                        {
+                            await dbContext.SaveChangesAsync(httpContext.RequestAborted);
+                        }
+
+                        if (createdEntry is null)
+                        {
+                            throw new InvalidOperationException(
+                                $"Declared ReplayCreatedResource<{createdResourceType.Name}> but no {createdResourceType.Name} was added."
+                            );
+                        }
+
+                        resource = ExtractPrimaryKey(createdEntry);
+                    }
+
+                    var payload = ReceiptResponseCapture.SerializeOutcome(handlerResult);
+                    return new HandlerExecution(new CommandOutcome(payload), resource);
+                },
+                httpContext.RequestAborted
+            );
+
+            return outcome.Status switch
+            {
+                ReceiptOutcomeStatus.Executed => handlerResult,
+                ReceiptOutcomeStatus.HandlerError => handlerResult,
+                ReceiptOutcomeStatus.Replayed => ReceiptResponseCapture.BuildReplayResult(
+                    outcome.Outcome!,
+                    httpContext
+                ),
+                ReceiptOutcomeStatus.FingerprintMismatch =>
+                    ReceiptProblemDetails.FingerprintMismatch(),
+                ReceiptOutcomeStatus.InProgress => ReceiptProblemDetails.OperationInProgress(),
+                _ => throw new InvalidOperationException(
+                    $"Unexpected receipt outcome status: {outcome.Status}"
+                ),
+            };
+        }
+        finally
+        {
+            if (createdResourceType is not null)
+            {
+                dbContext.SavingChanges -= CaptureCreatedEntry;
+            }
+        }
     }
 
     private string? ExtractKey(HttpContext httpContext)
@@ -122,30 +202,6 @@ public sealed class ReceiptEndpointFilter<TRequest>
         }
 
         return (DbContext)services.GetRequiredService(dbContextType);
-    }
-
-    private static EntityEntry SnapshotCreatedEntry(DbContext dbContext, Type resourceType)
-    {
-        var added = dbContext
-            .ChangeTracker.Entries()
-            .Where(e => e.Entity.GetType() == resourceType && e.State == EntityState.Added)
-            .ToList();
-
-        if (added.Count == 0)
-        {
-            throw new InvalidOperationException(
-                $"Declared ReplayCreatedResource<{resourceType.Name}> but no {resourceType.Name} was added."
-            );
-        }
-
-        if (added.Count > 1)
-        {
-            throw new InvalidOperationException(
-                $"Declared ReplayCreatedResource<{resourceType.Name}> but multiple {resourceType.Name} entities were added."
-            );
-        }
-
-        return added[0];
     }
 
     private static CapturedResource ExtractPrimaryKey(EntityEntry entry)

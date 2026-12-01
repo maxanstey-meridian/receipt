@@ -208,6 +208,42 @@ public sealed class ReceiptIntegrationTests : IDisposable
     }
 
     [Fact]
+    public async Task HandlerCanSaveBeforeReceiptCapture()
+    {
+        var request = new CreateCaseRequest("Handler save", "Saved before return");
+        var key = AutoKey();
+
+        _client.DefaultRequestHeaders.Remove("Idempotency-Key");
+        _client.DefaultRequestHeaders.Add("Idempotency-Key", key);
+
+        var firstResponse = await _client.PostAsJsonAsync("/cases-save", request);
+        firstResponse.StatusCode.Should().Be(HttpStatusCode.Created);
+
+        var firstBody = await firstResponse.Content.ReadFromJsonAsync<JsonElement>();
+
+        var secondResponse = await _client.PostAsJsonAsync("/cases-save", request);
+        secondResponse.StatusCode.Should().Be(HttpStatusCode.Created);
+
+        var secondBody = await secondResponse.Content.ReadFromJsonAsync<JsonElement>();
+        secondBody
+            .GetProperty("id")
+            .GetString()
+            .Should()
+            .Be(firstBody.GetProperty("id").GetString());
+
+        using var verifyScope = _factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<CasesDbContext>();
+        var caseCount = await verifyDb.Cases.CountAsync();
+        caseCount.Should().Be(1);
+
+        var receipt = await verifyDb
+            .Set<ReceiptRecordEntity>()
+            .FirstAsync(r => r.OperationName == "CreateCaseSave" && r.IdempotencyKey == key);
+        receipt.Status.Should().Be(Receipt.ReceiptStatus.Completed);
+        receipt.PrimaryResourceId.Should().Be(firstBody.GetProperty("id").GetString());
+    }
+
+    [Fact]
     public async Task CreatedResourceIsRecorded()
     {
         var request = new CreateCaseRequest("Resource test", "Checking primary resource capture");
