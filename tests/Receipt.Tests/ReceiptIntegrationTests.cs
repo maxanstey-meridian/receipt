@@ -341,6 +341,52 @@ public sealed class ReceiptIntegrationTests : IDisposable
     }
 
     [Fact]
+    public async Task DeleteExpiredAsync_DoesNotDeleteReceiptExpiringLaterToday()
+    {
+        // Pin the evaluation instant to noon UTC so both expiry timestamps are on the same
+        // calendar day regardless of when the test runs; the old string comparison deleted
+        // every receipt whose expiry fell on the evaluation date.
+        var now = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        var expired = NewCleanupReceipt("cleanup-expired", now.AddHours(-1), now);
+        var futureToday = NewCleanupReceipt("cleanup-future-today", now.AddHours(1), now);
+
+        _db.Set<ReceiptRecordEntity>().AddRange(expired, futureToday);
+        await _db.SaveChangesAsync();
+
+        var store = _dbScope.ServiceProvider.GetRequiredService<Receipt.IReceiptStore>();
+        var deleted = await store.DeleteExpiredAsync(now, 500, default);
+
+        deleted.Should().Be(1);
+
+        using var verifyScope = _factory.Services.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<CasesDbContext>();
+        (await verifyDb.Set<ReceiptRecordEntity>().AnyAsync(r => r.Id == futureToday.Id))
+            .Should()
+            .BeTrue("a receipt that expires later today is not expired yet");
+        (await verifyDb.Set<ReceiptRecordEntity>().AnyAsync(r => r.Id == expired.Id))
+            .Should()
+            .BeFalse();
+    }
+
+    private static ReceiptRecordEntity NewCleanupReceipt(
+        string key,
+        DateTimeOffset expiresAt,
+        DateTimeOffset now
+    ) =>
+        new()
+        {
+            Id = Guid.NewGuid(),
+            OperationName = "CleanupTest",
+            ScopeKey = "",
+            IdempotencyKey = key,
+            FingerprintHash = "hash",
+            Status = Receipt.ReceiptStatus.Completed,
+            CreatedAt = now,
+            UpdatedAt = now,
+            ExpiresAt = expiresAt,
+        };
+
+    [Fact]
     public async Task ConcurrentDuplicate_HandlerExecutesOnce_BothGetSameResponse()
     {
         var request = new CreateCaseRequest("Concurrent", "Real concurrency test");

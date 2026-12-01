@@ -34,13 +34,14 @@ public sealed class ReceiptCleanupWorker<TDbContext> : BackgroundService
             {
                 using var scope = _serviceProvider.CreateScope();
                 var dbContext = scope.ServiceProvider.GetRequiredService<TDbContext>();
-                var now = DateTimeOffset.UtcNow;
+                var clock = scope.ServiceProvider.GetRequiredService<IReceiptClock>();
 
-                var deleted = await dbContext
-                    .Set<ReceiptRecordEntity>()
-                    .Where(e => e.Status == ReceiptStatus.Completed && e.ExpiresAt < now)
-                    .Take(500)
-                    .ExecuteDeleteAsync(stoppingToken);
+                var deleted = await ReceiptRecordCleanup.DeleteExpiredAsync(
+                    dbContext,
+                    clock.UtcNow,
+                    500,
+                    stoppingToken
+                );
 
                 if (deleted > 0)
                 {

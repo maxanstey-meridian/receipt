@@ -135,20 +135,11 @@ public sealed class EfReceiptStore<TDbContext> : IReceiptStore
         return entity is not null ? MapToSnapshot(entity) : null;
     }
 
-    public async Task<int> DeleteExpiredAsync(
+    public Task<int> DeleteExpiredAsync(
         DateTimeOffset now,
         int batchSize = 500,
         CancellationToken ct = default
-    )
-    {
-        return await _dbContext.Database.ExecuteSqlRawAsync(
-            "DELETE FROM receipt_records WHERE rowid IN ("
-                + "SELECT rowid FROM receipt_records WHERE status = 1 AND expires_at < {0} "
-                + "ORDER BY expires_at LIMIT {1})",
-            new object[] { now.UtcDateTime.ToString("O"), batchSize },
-            ct
-        );
-    }
+    ) => ReceiptRecordCleanup.DeleteExpiredAsync(_dbContext, now, batchSize, ct);
 
     private static ReceiptSnapshot MapToSnapshot(ReceiptRecordEntity entity)
     {
