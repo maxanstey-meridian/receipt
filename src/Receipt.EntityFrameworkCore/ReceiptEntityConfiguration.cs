@@ -33,10 +33,7 @@ public sealed class ReceiptRecordEntityConfiguration : IEntityTypeConfiguration<
 
         builder.Property(x => x.Status).HasColumnName("status").IsRequired();
 
-        builder
-            .Property(x => x.OutcomePayload)
-            .HasColumnName("outcome_payload")
-            .HasColumnType("BLOB");
+        builder.Property(x => x.OutcomePayload).HasColumnName("outcome_payload");
 
         builder
             .Property(x => x.PrimaryResourceType)
